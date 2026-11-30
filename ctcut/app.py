@@ -37,14 +37,14 @@ from ctcut.dicom import (
 )
 
 
-class Job(QObject):
+class Job(QThread):
     progress = Signal(int, int)
-    completed = Signal(object, str, bool)
 
-    def __init__(self, operation: Callable):
-        super().__init__()
+    def __init__(self, operation: Callable, parent: QObject | None = None):
+        super().__init__(parent)
         self.operation = operation
         self.cancelled = Event()
+        self.outcome = (None, "", False)
 
     def check_cancel(self) -> None:
         if self.cancelled.is_set():
@@ -55,15 +55,15 @@ class Job(QObject):
         try:
             result = self.operation(self.check_cancel, self.progress.emit)
         except Cancelled:
-            self.completed.emit(None, "", True)
+            self.outcome = (None, "", True)
         except DicomError as exc:
-            self.completed.emit(None, str(exc), False)
+            self.outcome = (None, str(exc), False)
         except OSError:
-            self.completed.emit(None, "文件访问失败，请检查文件权限和可用磁盘空间。", False)
+            self.outcome = (None, "文件访问失败，请检查文件权限和可用磁盘空间。", False)
         except Exception:
-            self.completed.emit(None, "处理失败，请检查输入文件。", False)
+            self.outcome = (None, "处理失败，请检查输入文件。", False)
         else:
-            self.completed.emit(result, "", False)
+            self.outcome = (result, "", False)
 
 
 class SliceViewer(QWidget):
@@ -118,10 +118,8 @@ class MainWindow(QMainWindow):
         self.series: Series | None = None
         self.folder: Path | None = None
         self.output: Path | None = None
-        self.thread: QThread | None = None
-        self.job: Job | None = None
+        self.thread: Job | None = None
         self.closing = False
-        self.outcome = (None, "", False)
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(55)
@@ -214,6 +212,7 @@ class MainWindow(QMainWindow):
         self.target.addItem("512 × 512")
         self.summary = QLabel()
         self.export = QPushButton("导出 DICOM…")
+        self.export.setMinimumWidth(148)
         self.export.setObjectName("primary")
         self.export.clicked.connect(self.choose_destination)
         settings.addWidget(self.resize_check, 1, 0, 1, 2)
@@ -367,14 +366,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "结果文件夹", str(self.output))
 
     def start_job(self, message: str, operation: Callable) -> None:
-        self.thread = QThread(self)
-        self.job = Job(operation)
-        self.job.moveToThread(self.thread)
-        self.thread.started.connect(self.job.run)
-        self.job.progress.connect(self.update_progress)
-        self.job.completed.connect(self.record_outcome)
-        self.job.completed.connect(self.thread.quit)
-        self.thread.finished.connect(self.job.deleteLater)
+        self.thread = Job(operation, self)
+        self.thread.progress.connect(self.update_progress)
         self.thread.finished.connect(self.finish_job)
         self.thread.finished.connect(self.thread.deleteLater)
         self.status.setText(message)
@@ -390,24 +383,23 @@ class MainWindow(QMainWindow):
         if total:
             self.progress.setRange(0, total)
             self.progress.setValue(done)
-        elif self.job and not self.job.cancelled.is_set():
+        elif self.thread and not self.thread.cancelled.is_set():
             self.status.setText(f"正在扫描 DICOM 文件，已发现 {done} 组 CT 序列…")
 
     @Slot()
     def cancel_job(self) -> None:
-        if self.job:
-            self.job.cancelled.set()
+        if self.thread:
+            self.thread.cancelled.set()
             self.cancel.setEnabled(False)
             self.status.setText("正在取消…")
 
-    @Slot(object, str, bool)
-    def record_outcome(self, result, error: str, cancelled: bool) -> None:
-        self.outcome = (result, error, cancelled)
-
     @Slot()
     def finish_job(self) -> None:
-        result, error, cancelled = self.outcome
-        self.thread = self.job = None
+        thread = self.thread
+        if thread is None:
+            return
+        result, error, cancelled = thread.outcome
+        self.thread = None
         self.cancel.hide()
         self.progress.hide()
         if self.closing:
