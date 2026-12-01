@@ -15,8 +15,13 @@ if ($LASTEXITCODE) { throw "Installing build dependencies failed." }
 & $Python -m pytest -q
 if ($LASTEXITCODE) { throw "Tests failed." }
 
-& $Python -m PyInstaller --noconfirm --noupx --onedir --windowed --name CT-cut main.py
+& $Python -m PyInstaller --noconfirm --noupx --onedir --windowed --name CT-cut `
+    --hidden-import gdcm --collect-binaries _gdcm main.py
 if ($LASTEXITCODE) { throw "Packaging CT-cut failed." }
+
+$Exe = Join-Path $PSScriptRoot "dist\CT-cut\CT-cut.exe"
+$DecoderCheck = Start-Process -FilePath $Exe -ArgumentList "--check-decoders" -Wait -PassThru
+if ($DecoderCheck.ExitCode -ne 0) { throw "Bundled DICOM decoders could not be loaded." }
 
 Compress-Archive -Path "dist\CT-cut" -DestinationPath "dist\CT-cut-windows-x64.zip" -Force
 Get-Item "dist\CT-cut-windows-x64.zip"

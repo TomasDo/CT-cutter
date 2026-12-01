@@ -33,7 +33,8 @@ from PySide6.QtWidgets import (
 )
 
 from ctcut.dicom import (
-    TARGET_SIZE, Cancelled, DicomError, ScanResult, Series, export_series, preview_slice, scan_folder,
+    TARGET_SIZE, Cancelled, DicomError, ScanResult, Series, encoding_name,
+    export_series, preview_slice, scan_folder,
 )
 
 
@@ -101,7 +102,7 @@ class SliceViewer(QWidget):
 
     def wheelEvent(self, event: QWheelEvent):
         delta = event.angleDelta().y()
-        if not self.image.isNull() and delta:
+        if self.isEnabled() and delta:
             steps = max(1, abs(delta) // 120)
             self.stepped.emit(-steps if delta > 0 else steps)
             event.accept()
@@ -274,7 +275,8 @@ class MainWindow(QMainWindow):
             name = f"{series.number}  {description}" if series.number else description
             item = QTreeWidgetItem(studies[series.study_uid], [name, shape, str(len(series.slices))])
             item.setData(0, Qt.ItemDataRole.UserRole, series)
-            item.setToolTip(0, f"<p>{escape(name)}<br>{escape(series.issue)}</p>")
+            encodings = " / ".join(encoding_name(syntax) for syntax in series.encodings)
+            item.setToolTip(0, f"<p>{escape(name)}<br>{escape(encodings)}<br>{escape(series.issue)}</p>")
             if not series.issue and first_enabled is None:
                 first_enabled = item
         if first_enabled is not None:
@@ -298,7 +300,9 @@ class MainWindow(QMainWindow):
         self.resize_check.setChecked(False)
         if self.series:
             description = self.series.description or "未命名序列"
-            self.series_detail.setText(f"{description}\n{self.series.issue or '滚轮或滑块可逐层浏览'}")
+            encodings = " / ".join(encoding_name(syntax) for syntax in self.series.encodings)
+            details = self.series.issue or "滚轮或滑块可逐层浏览"
+            self.series_detail.setText(f"{description} · {encodings}\n{details}")
         else:
             self.series_detail.setText("选择一组序列查看切片")
         self.slice_changed()
@@ -315,12 +319,15 @@ class MainWindow(QMainWindow):
     def show_slice(self) -> None:
         if not self.series or self.series.issue:
             return
+        layer = self.slider.value()
         try:
-            pixels, spacing = preview_slice(self.series.slices[self.slider.value() - 1])
+            pixels, spacing = preview_slice(self.series.slices[layer - 1])
             image = QImage(pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0],
                            QImage.Format.Format_Grayscale8).copy()
-        except (DicomError, ValueError, TypeError, RuntimeError):
-            self.viewer.display(None, "这一层无法预览")
+        except DicomError as exc:
+            self.viewer.display(None, f"第 {layer} 层无法预览。{exc}")
+        except (ValueError, TypeError, RuntimeError):
+            self.viewer.display(None, f"第 {layer} 层无法预览，请检查切片的窗宽和窗位。")
         else:
             self.viewer.display(image, column_to_row=spacing[1] / spacing[0])
 
@@ -330,6 +337,7 @@ class MainWindow(QMainWindow):
         enabled = idle and valid
         self.open.setEnabled(idle)
         self.tree.setEnabled(idle)
+        self.viewer.setEnabled(enabled)
         self.open_result.setEnabled(idle)
         for widget in (self.first, self.last, self.slider, self.set_first, self.set_last):
             widget.setEnabled(enabled)

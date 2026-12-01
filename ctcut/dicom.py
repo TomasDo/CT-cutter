@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from filecmp import cmp
 from os import walk
 from pathlib import Path
+from struct import error as StructError
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -13,13 +14,21 @@ import numpy as np
 from pydicom import dcmread, dcmwrite
 from pydicom.dataset import Dataset
 from pydicom.errors import InvalidDicomError
-from pydicom.pixels import apply_modality_lut, apply_windowing
+from pydicom.pixels import apply_modality_lut, apply_windowing, get_decoder, pixel_array
 from pydicom.uid import (
     CTImageStorage,
     ExplicitVRBigEndian,
     ExplicitVRLittleEndian,
     ImplicitVRLittleEndian,
+    JPEG2000,
+    JPEG2000Lossless,
+    JPEGLSLossless,
+    JPEGLSNearLossless,
+    JPEGLossless,
+    JPEGLosslessSV1,
     MediaStorageDirectoryStorage,
+    RLELossless,
+    UID,
     generate_uid,
 )
 from pydicom.valuerep import format_number_as_ds
@@ -27,6 +36,14 @@ from pydicom.valuerep import format_number_as_ds
 
 TARGET_SIZE = 512
 NATIVE_SYNTAXES = (ExplicitVRLittleEndian, ImplicitVRLittleEndian, ExplicitVRBigEndian)
+GDCM_SYNTAXES = {
+    JPEGLossless: "JPEG Lossless",
+    JPEGLosslessSV1: "JPEG Lossless SV1",
+    JPEGLSLossless: "JPEG-LS Lossless",
+    JPEGLSNearLossless: "JPEG-LS Near Lossless",
+    JPEG2000Lossless: "JPEG 2000 Lossless",
+    JPEG2000: "JPEG 2000",
+}
 HEADER_TAGS = [
     "StudyInstanceUID", "StudyDate", "StudyTime", "SeriesInstanceUID",
     "SeriesNumber", "SeriesDescription", "SOPClassUID", "SOPInstanceUID",
@@ -49,6 +66,7 @@ class Cancelled(Exception):
 class Slice:
     path: Path
     uid: str
+    syntax: UID
 
 
 @dataclass(frozen=True)
@@ -63,11 +81,49 @@ class Series:
     slices: tuple[Slice, ...]
     issue: str = ""
 
+    @property
+    def encodings(self) -> tuple[UID, ...]:
+        return tuple(dict.fromkeys(item.syntax for item in self.slices))
+
 
 @dataclass(frozen=True)
 class ScanResult:
     series: tuple[Series, ...]
     unreadable: int
+
+
+def encoding_name(syntax: UID) -> str:
+    if syntax in NATIVE_SYNTAXES:
+        return "未压缩"
+    if syntax == RLELossless:
+        return "RLE Lossless"
+    return GDCM_SYNTAXES.get(syntax, str(syntax) or "编码未知")
+
+
+def _pixel_decoder(syntax: UID) -> str:
+    if syntax in NATIVE_SYNTAXES:
+        return ""
+    if not syntax:
+        raise DicomError("缺少 DICOM 传输语法 UID。")
+    if syntax == RLELossless:
+        plugin = "pydicom"
+    elif syntax in GDCM_SYNTAXES:
+        plugin = "gdcm"
+    else:
+        raise DicomError(f"暂不支持 DICOM 编码 {syntax}。")
+    if plugin not in get_decoder(syntax).available_plugins:
+        raise DicomError(f"{encoding_name(syntax)} 解码器无法加载，请使用完整的 CT-cut 安装包。")
+    return plugin
+
+
+def check_bundled_decoders() -> None:
+    for syntax in (*GDCM_SYNTAXES, RLELossless):
+        _pixel_decoder(syntax)
+
+
+def _slice_header(path: Path, dataset: Dataset) -> Slice:
+    return Slice(path, _text(dataset, "SOPInstanceUID"),
+                 dataset.file_meta.get("TransferSyntaxUID") or UID(""))
 
 
 def _vector(dataset: Dataset, field: str, length: int) -> np.ndarray:
@@ -171,12 +227,22 @@ def _build_series(
         else:
             unique[uid] = (path, d)
     available = entries if issue else unique.values()
-    slices = tuple(Slice(path, _text(d, "SOPInstanceUID")) for path, d in available)
+    slices = tuple(_slice_header(path, d) for path, d in available)
     if not issue:
         try:
             slices = _order_slices(list(unique.values()), shape, check_cancel)
         except DicomError as exc:
             issue = str(exc)
+        else:
+            encodings = dict.fromkeys(item.syntax for item in slices)
+            errors = []
+            for syntax in encodings:
+                try:
+                    _pixel_decoder(syntax)
+                except DicomError as exc:
+                    errors.append(str(exc))
+            if len(errors) == len(encodings):
+                issue = " ".join(errors)
 
     return Series(
         _text(first, "StudyInstanceUID"), _text(first, "StudyDate"), _text(first, "StudyTime"),
@@ -213,8 +279,6 @@ def _order_slices(
     positions = []
     for path, d in entries:
         check_cancel()
-        if d.file_meta.get("TransferSyntaxUID") not in NATIVE_SYNTAXES:
-            raise DicomError("仅支持未压缩的 DICOM 像素数据。")
         bits = d.get("BitsStored") or 0
         if (d.get("SamplesPerPixel") != 1 or d.get("BitsAllocated") != 16
                 or not 1 <= bits <= 16 or d.get("HighBit") != bits - 1
@@ -226,7 +290,7 @@ def _order_slices(
         if not np.allclose(_vector(d, "PixelSpacing", 2), spacing, atol=1e-5, rtol=0):
             raise DicomError("序列内像素间距不一致。")
         position = _vector(d, "ImagePositionPatient", 3)
-        positions.append((float(position @ normal), Slice(path, str(d.SOPInstanceUID))))
+        positions.append((float(position @ normal), _slice_header(path, d)))
     positions.sort(key=lambda item: item[0])
     if any(b[0] - a[0] < 1e-4 for a, b in zip(positions, positions[1:])):
         raise DicomError("存在空间位置重叠的切片，无法确定唯一层序。")
@@ -234,22 +298,31 @@ def _order_slices(
 
 
 def _read_slice(item: Slice) -> tuple[Dataset, np.ndarray]:
+    plugin = _pixel_decoder(item.syntax)
     try:
         dataset = dcmread(item.path)
         if dataset.get("SOPInstanceUID") != item.uid:
             raise DicomError("切片已变更，请重新扫描来源文件夹。")
-        syntax = dataset.file_meta.get("TransferSyntaxUID")
-        if syntax not in NATIVE_SYNTAXES:
+        if dataset.file_meta.get("TransferSyntaxUID") != item.syntax:
             raise DicomError("切片编码已变更，请重新扫描来源文件夹。")
-        if len(dataset.PixelData) != int(dataset.Rows) * int(dataset.Columns) * 2:
+        shape = (int(dataset.Rows), int(dataset.Columns))
+        if not plugin and len(dataset.PixelData) != shape[0] * shape[1] * 2:
             raise DicomError("切片的像素数据长度与图像尺寸不符。")
-        pixels = dataset.pixel_array
-    except DicomError:
-        raise
-    except (OSError, EOFError, InvalidDicomError, ValueError, RuntimeError, AttributeError) as exc:
-        raise DicomError("切片无法读取或像素数据不完整。") from exc
-    if pixels.ndim != 2:
-        raise DicomError("切片不是单帧灰度图像。")
+    except (OSError, EOFError, InvalidDicomError, ValueError, TypeError, AttributeError, StructError) as exc:
+        raise DicomError("切片无法读取或文件头不完整。") from exc
+
+    try:
+        pixels = pixel_array(dataset, raw=True, decoding_plugin=plugin)
+    except (ValueError, TypeError, RuntimeError, AttributeError, EOFError, IndexError, StructError) as exc:
+        raise DicomError(f"{encoding_name(item.syntax)} 像素数据解码失败。") from exc
+    if pixels.shape != shape or not pixels.size:
+        raise DicomError("解码得到的图像尺寸与文件头不符。")
+    if plugin:
+        signed = dataset.PixelRepresentation == 1
+        limit = 1 << (int(dataset.BitsStored) - signed)
+        if (pixels.dtype.kind != ("i" if signed else "u")
+                or pixels.min() < (-limit if signed else 0) or pixels.max() >= limit):
+            raise DicomError(f"{encoding_name(item.syntax)} 解码得到的像素值与文件头不符。")
     return dataset, pixels
 
 
@@ -336,10 +409,7 @@ def _resize_slice(dataset: Dataset, pixels: np.ndarray) -> None:
     dataset.ImagePositionPatient = [format_number_as_ds(float(v)) for v in position]
     dataset.Rows = dataset.Columns = TARGET_SIZE
 
-    endian = ">" if dataset.file_meta.TransferSyntaxUID == ExplicitVRBigEndian else "<"
-    dtype = np.dtype(endian + ("i2" if dataset.PixelRepresentation else "u2"))
-    dataset.PixelData = resized.astype(dtype).tobytes()
-    dataset["PixelData"].VR = "OW"
+    _set_native_pixels(dataset, resized)
 
     # These optional attributes may describe the old pixel grid or pixel extrema.
     for keyword in (
@@ -353,6 +423,21 @@ def _resize_slice(dataset: Dataset, pixels: np.ndarray) -> None:
         if 0x6000 <= tag.group <= 0x60FF or 0x5000 <= tag.group <= 0x50FF:
             del dataset[tag]
     dataset.remove_private_tags()
+
+
+def _set_native_pixels(dataset: Dataset, pixels: np.ndarray) -> None:
+    syntax = dataset.file_meta.TransferSyntaxUID
+    if syntax not in NATIVE_SYNTAXES:
+        dataset.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        for keyword in ("ExtendedOffsetTable", "ExtendedOffsetTableLengths", "EncapsulatedPixelDataValueTotalLength"):
+            if keyword in dataset:
+                del dataset[keyword]
+    endian = ">" if syntax == ExplicitVRBigEndian else "<"
+    dtype = np.dtype(endian + ("i2" if dataset.PixelRepresentation else "u2"))
+    dataset.PixelData = pixels.astype(dtype, copy=False).tobytes()
+    pixel_data = dataset["PixelData"]
+    pixel_data.VR = "OW"
+    pixel_data.is_undefined_length = False
 
 
 def export_series(
@@ -386,9 +471,12 @@ def export_series(
                 if pixels.shape != series.dimensions:
                     raise DicomError("图像尺寸已变更，请重新扫描。")
                 resized = resize and pixels.shape != (TARGET_SIZE, TARGET_SIZE)
+                decoded = item.syntax not in NATIVE_SYNTAXES
                 if resized:
                     _resize_slice(dataset, pixels)
-                _mark_derived(dataset, uid, number, resized)
+                elif decoded:
+                    _set_native_pixels(dataset, pixels)
+                _mark_derived(dataset, uid, number, resized, decoded)
                 dcmwrite(work / f"IM{number:06d}.dcm", dataset, enforce_file_format=True)
             except DicomError as exc:
                 raise DicomError(f"第 {first + number - 1} 层导出失败。{exc}") from exc
@@ -402,7 +490,9 @@ def export_series(
     return output
 
 
-def _mark_derived(dataset: Dataset, series_uid: str, number: int, resized: bool) -> None:
+def _mark_derived(
+    dataset: Dataset, series_uid: str, number: int, resized: bool, decoded: bool,
+) -> None:
     reference = Dataset()
     reference.ReferencedSOPClassUID = dataset.SOPClassUID
     reference.ReferencedSOPInstanceUID = dataset.SOPInstanceUID
@@ -419,10 +509,13 @@ def _mark_derived(dataset: Dataset, series_uid: str, number: int, resized: bool)
     image_type = [source_type] if isinstance(source_type, str) else list(source_type)
     dataset.ImageType = ["DERIVED", "SECONDARY", *(image_type[2:] or ["OTHER"])]
     dataset.SeriesDescription = f"CT-cut {'512x512' if resized else 'Crop'} {dataset.get('SeriesDescription', '')}".strip()[:64]
-    dataset.DerivationDescription = (
-        "CT-cut: slice range and in-plane area-average downsampling to 512 x 512."
-        if resized else "CT-cut: selected slice range with original pixel data."
-    )
+    if resized:
+        derivation = "slice range and in-plane area-average downsampling to 512 x 512."
+    elif decoded:
+        derivation = "selected slice range with decoded pixel values."
+    else:
+        derivation = "selected slice range with original pixel data."
+    dataset.DerivationDescription = f"CT-cut: {derivation}"
     for keyword in ("DigitalSignaturesSequence", "MACParametersSequence", "DataSetTrailingPadding"):
         if keyword in dataset:
             del dataset[keyword]
