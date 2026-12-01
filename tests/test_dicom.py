@@ -23,10 +23,10 @@ def test_scan_groups_and_sorts_in_patient_coordinates(tmp_path, make_ct):
 
     result = scan_folder(tmp_path)
     assert len(result.series) == 3
-    supported, = (series for series in result.series if not series.issue)
+    supported, = (series for series in result.series if series.uid == start.SeriesInstanceUID)
     assert [item.uid for item in supported.slices] == [start.SOPInstanceUID, end.SOPInstanceUID]
     assert {series.issue for series in result.series if series.issue} == {
-        "仅支持尺寸一致的方形图像。", "仅支持常规单帧 CT。",
+        "增强型 CT 的帧数与逐帧功能组不一致。",
     }
     image, spacing = preview_slice(supported.slices[0])
     assert image.shape == (768, 768)
@@ -145,3 +145,88 @@ def test_failed_export_leaves_no_output(tmp_path, make_ct, monkeypatch, mode):
     assert completed == [1]
     assert list(target.iterdir()) == []
     assert {file.name: file.read_bytes() for file in source.iterdir()} == originals
+
+
+def test_rectangle_preview_and_native_crop_only(tmp_path, make_ct):
+    source = tmp_path / "source"
+    source.mkdir()
+    originals = [make_ct(source / str(i), i, np.full((566, 844), i)) for i in (3, 1, 2)]
+    series, = scan_folder(source).series
+    assert not series.issue
+    assert preview_slice(series.slices[0])[0].shape == (566, 844)
+    with pytest.raises(DicomError, match="长方形"):
+        export_series(series, 1, 3, True, tmp_path)
+    folder = export_series(series, 2, 2, False, tmp_path)
+    result = dcmread(next(folder.glob("*.dcm")))
+    assert (result.Rows, result.Columns) == (566, 844)
+    assert result.PixelData == originals[2].PixelData
+    assert result.ImagePositionPatient == originals[2].ImagePositionPatient
+    assert result.PixelSpacing == originals[2].PixelSpacing
+
+
+def test_no_preamble_with_file_meta_and_deflate(tmp_path, make_ct):
+    from pydicom.uid import DeflatedExplicitVRLittleEndian, ExplicitVRLittleEndian
+
+    path = tmp_path / "slice"
+    original = make_ct(path, pixels=np.full((15, 17), -17))
+    original.file_meta.TransferSyntaxUID = DeflatedExplicitVRLittleEndian
+    dicom.dcmwrite(path, original, enforce_file_format=True)
+    path.write_bytes(path.read_bytes()[132:])
+    series, = scan_folder(tmp_path).series
+    assert not series.issue
+    assert preview_slice(series.slices[0])[0].shape == (15, 17)
+    folder = export_series(series, 1, 1, False, tmp_path)
+    result = dcmread(next(folder.glob("*.dcm")))
+    assert result.file_meta.TransferSyntaxUID == ExplicitVRLittleEndian
+    np.testing.assert_array_equal(result.pixel_array, -17)
+
+
+def test_classic_temporal_positions_are_separate_volumes(tmp_path, make_ct):
+    for time in (1, 2):
+        for layer in (1, 2):
+            make_ct(tmp_path / f"{time}-{layer}", layer, np.full((7, 8), time),
+                    TemporalPositionIdentifier=time)
+    volumes = scan_folder(tmp_path).series
+    assert len(volumes) == 2
+    for time, volume in enumerate(volumes, 1):
+        assert not volume.issue and len(volume.slices) == 2
+        assert f"时相 {time}" in volume.description
+        assert all(dcmread(item.path).TemporalPositionIdentifier == time for item in volume.slices)
+
+
+@pytest.mark.parametrize("implicit, little", [(True, True), (False, True), (False, False)])
+def test_raw_dataset_without_file_meta_preserves_native_values(tmp_path, make_ct, implicit, little):
+    from pydicom.filebase import DicomBytesIO
+    from pydicom.filewriter import write_dataset
+
+    path = tmp_path / "image"
+    pixels = np.arange(-15, 20).reshape(5, 7)
+    original = make_ct(path, pixels=pixels)
+    original.PixelData = pixels.astype("<i2" if little else ">i2").tobytes()
+    original["PixelData"].VR = "OW"
+    raw = DicomBytesIO()
+    raw.is_implicit_VR, raw.is_little_endian = implicit, little
+    write_dataset(raw, original)
+    path.write_bytes(raw.getvalue())
+    series, = scan_folder(tmp_path).series
+    assert not series.issue
+    assert preview_slice(series.slices[0])[0].shape == (5, 7)
+    folder = export_series(series, 1, 1, False, tmp_path)
+    result = dcmread(next(folder.glob("*.dcm")))
+    np.testing.assert_array_equal(result.pixel_array, pixels)
+
+
+def test_raw_encapsulated_without_declared_syntax_is_identified(tmp_path, make_ct):
+    from pydicom.filebase import DicomBytesIO
+    from pydicom.filewriter import write_dataset
+    from pydicom.uid import RLELossless
+
+    path = tmp_path / "image"
+    original = make_ct(path, pixels=np.zeros((16, 16)))
+    original.compress(RLELossless, generate_instance_uid=False)
+    raw = DicomBytesIO()
+    raw.is_implicit_VR, raw.is_little_endian = False, True
+    write_dataset(raw, original)
+    path.write_bytes(raw.getvalue())
+    series, = scan_folder(tmp_path).series
+    assert "缺少 DICOM 传输语法" in series.issue

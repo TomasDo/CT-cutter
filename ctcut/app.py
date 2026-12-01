@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QRect, QSize, Qt, QSignalBlocker, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QImage, QPainter, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -36,6 +36,9 @@ from ctcut.dicom import (
     TARGET_SIZE, Cancelled, DicomError, ScanResult, Series, encoding_name,
     export_series, preview_slice, scan_folder,
 )
+
+
+THICKNESS_PRESETS = (0.3, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0)
 
 
 class Job(QThread):
@@ -206,20 +209,33 @@ class MainWindow(QMainWindow):
             settings.addWidget(caption, 0, position)
             settings.addWidget(spin, 0, position + 1)
             settings.addWidget(button, 0, position + 2)
-        self.resize_check = QCheckBox("降采样")
+        self.resize_check = QCheckBox("层内降采样")
         self.resize_check.toggled.connect(self.refresh_controls)
         self.target = QComboBox()
         self.target.setAccessibleName("目标分辨率")
         self.target.addItem("512 × 512")
         self.summary = QLabel()
+        self.thick_check = QCheckBox("厚层重建")
+        self.thick_check.toggled.connect(self.refresh_controls)
+        self.thickness = QComboBox()
+        self.thickness.setAccessibleName("目标层厚")
+        self.thickness.setPlaceholderText("选择层厚")
+        self.thickness.setToolTip("目标层厚（mm）")
+        self.thickness.currentIndexChanged.connect(self.refresh_controls)
+        self.thickness_detail = QLabel()
+        self.thickness_detail.setWordWrap(True)
+        self.thickness_detail.setObjectName("muted")
         self.export = QPushButton("导出 DICOM…")
         self.export.setMinimumWidth(148)
         self.export.setObjectName("primary")
         self.export.clicked.connect(self.choose_destination)
         settings.addWidget(self.resize_check, 1, 0, 1, 2)
         settings.addWidget(self.target, 1, 2)
-        settings.addWidget(self.summary, 1, 3, 1, 3)
-        settings.addWidget(self.export, 0, 7, 2, 1)
+        settings.addWidget(self.summary, 1, 3, 1, 4)
+        settings.addWidget(self.thick_check, 2, 0, 1, 2)
+        settings.addWidget(self.thickness, 2, 2, 1, 2)
+        settings.addWidget(self.thickness_detail, 2, 4, 1, 3)
+        settings.addWidget(self.export, 0, 7, 3, 1)
         settings.setColumnStretch(6, 1)
         root.addWidget(panel)
 
@@ -298,10 +314,17 @@ class MainWindow(QMainWindow):
             widget.setValue(value)
             widget.blockSignals(False)
         self.resize_check.setChecked(False)
+        self.thick_check.setChecked(False)
+        with QSignalBlocker(self.thickness):
+            self.thickness.setCurrentIndex(-1)
         if self.series:
             description = self.series.description or "未命名序列"
             encodings = " / ".join(encoding_name(syntax) for syntax in self.series.encodings)
-            details = self.series.issue or "滚轮或滑块可逐层浏览"
+            if self.series.slices and self.series.slices[0].enhanced is not None:
+                encodings = "增强型 CT · " + encodings
+            details = self.series.issue or self.series.resize_issue or "滚轮或滑块可逐层浏览"
+            if self.series.supplemental_color and not self.series.issue:
+                details = "预览显示灰度，原尺寸导出保留补充色表。" + details
             self.series_detail.setText(f"{description} · {encodings}\n{details}")
         else:
             self.series_detail.setText("选择一组序列查看切片")
@@ -341,20 +364,72 @@ class MainWindow(QMainWindow):
         self.open_result.setEnabled(idle)
         for widget in (self.first, self.last, self.slider, self.set_first, self.set_last):
             widget.setEnabled(enabled)
-        size = self.series.dimensions[0] if valid else 0
-        can_resize = size >= TARGET_SIZE
-        self.resize_check.setEnabled(enabled and can_resize)
-        self.resize_check.setToolTip("源图像小于 512×512 时仅可保留原分辨率。" if valid and not can_resize else "")
+        resize_issue = self.series.resize_issue if valid else ""
+        self.resize_check.setEnabled(enabled and not resize_issue)
+        self.resize_check.setToolTip(resize_issue)
         self.target.setEnabled(enabled and self.resize_check.isChecked())
-        count = self.last.value() - self.first.value() + 1
+        first, last = self.first.value(), self.last.value()
+        count = last - first + 1
+        thickness_error = ""
+        thickened = self.thick_check.isChecked()
+        source_range = None
+        plans = {}
+        if valid and count > 0:
+            try:
+                source_range = self.series.thickness_range(first, last)
+            except DicomError as exc:
+                thickness_error = str(exc)
+            else:
+                for target in THICKNESS_PRESETS:
+                    try:
+                        plans[target] = source_range.plan(target)
+                    except DicomError:
+                        continue
+                if not plans:
+                    if source_range.source_thickness >= THICKNESS_PRESETS[-1]:
+                        thickness_error = f"原最大层厚 {source_range.source_thickness:g} mm，暂无更厚的档位。"
+                    else:
+                        thickness_error = "所选范围没有可用的层厚档位。"
+        selected = self.update_thickness_choices(tuple(plans))
+        self.thick_check.setEnabled(enabled and (bool(plans) or thickened))
+        self.thick_check.setToolTip(thickness_error or "合并相邻切片，生成目标层厚的派生序列。")
+        self.thickness.setEnabled(enabled and thickened and bool(plans))
+        detail = thickness_error
+        if plans:
+            detail = (f"原最大层厚 {source_range.source_thickness:.4g} mm · "
+                      f"原层间距 {source_range.input_spacing:.4g} mm")
+            if thickened:
+                if selected is None:
+                    thickness_error = detail = "请选择目标层厚。"
+                else:
+                    plan = plans[selected]
+                    count = plan.count
+                    gap = f" · 输出层间距 {plan.spacing:.4g} mm" if plan.spacing is not None else " · 单层"
+                    detail = f"覆盖 {source_range.coverage:.4g} mm{gap}"
+        self.thickness_detail.setText(detail)
         if not valid:
             self.summary.setText("选择可导出的序列")
         elif count < 1:
             self.summary.setText("结束层须大于或等于起始层")
+        elif thickened and thickness_error:
+            self.summary.setText("调整厚层重建设置后可导出")
         else:
-            output_size = TARGET_SIZE if self.resize_check.isChecked() else size
-            self.summary.setText(f"预计导出 {count} 层 · {output_size} × {output_size}")
-        self.export.setEnabled(enabled and count > 0)
+            rows, columns = (TARGET_SIZE, TARGET_SIZE) if self.resize_check.isChecked() else self.series.dimensions
+            self.summary.setText(f"预计导出 {count} 层 · {rows} × {columns}")
+        self.export.setEnabled(enabled and count > 0 and not (thickened and thickness_error))
+
+    def update_thickness_choices(self, choices: tuple[float, ...]) -> float | None:
+        current = self.thickness.currentData()
+        if current not in choices:
+            current = choices[0] if choices and not self.thick_check.isChecked() else None
+        old_choices = tuple(self.thickness.itemData(i) for i in range(self.thickness.count()))
+        with QSignalBlocker(self.thickness):
+            if choices != old_choices:
+                self.thickness.clear()
+                for target in choices:
+                    self.thickness.addItem(f"{target:.1f} mm", target)
+            self.thickness.setCurrentIndex(self.thickness.findData(current) if current is not None else -1)
+        return current
 
     def choose_destination(self) -> None:
         home = QFileDialog.getExistingDirectory(self, "选择结果存放位置", str(self.folder.parent))
@@ -365,9 +440,19 @@ class MainWindow(QMainWindow):
         series = self.series
         first, last = self.first.value(), self.last.value()
         resize = self.resize_check.isChecked()
-        self.start_job("正在导出 DICOM…", lambda check, notify: (
-            export_series(series, first, last, resize, destination, check, notify), last - first + 1
-        ))
+        thickened = self.thick_check.isChecked()
+        thickness = self.thickness.currentData() if thickened else None
+
+        def export_selected(check, notify):
+            count = last - first + 1
+            if thickened:
+                if thickness is None:
+                    raise DicomError("请选择目标层厚。")
+                count = series.thickness_range(first, last).plan(thickness).count
+            return export_series(series, first, last, resize, destination, check, notify,
+                                 thickness=thickness), count
+
+        self.start_job("正在导出 DICOM…", export_selected)
 
     def show_result(self) -> None:
         if self.output and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output))):
@@ -447,9 +532,10 @@ def main() -> int:
         QTreeWidget::item { padding: 5px 2px; }
         QFrame#exportPanel { background: #e6edf6; border-radius: 6px; }
         QPushButton { padding: 5px 10px; }
+        QPushButton#primary { font-weight: bold; padding: 9px 14px; }
         QPushButton#primary:enabled {
             background: #184888; color: white; border: 1px solid #184888;
-            border-radius: 5px; font-weight: bold; padding: 9px 14px;
+            border-radius: 5px;
         }
         QPushButton#primary:hover { background: #245ca0; }
         QPushButton#primary:focus { border: 2px solid #284166; }

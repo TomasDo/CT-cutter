@@ -16,7 +16,8 @@ if ($LASTEXITCODE) { throw "Installing build dependencies failed." }
 if ($LASTEXITCODE) { throw "Tests failed." }
 
 & $Python -m PyInstaller --noconfirm --noupx --onedir --windowed --name CT-cut `
-    --hidden-import gdcm --collect-binaries _gdcm main.py
+    --hidden-import gdcm --collect-binaries _gdcm --hidden-import libjpeg --hidden-import openjpeg `
+    --copy-metadata pylibjpeg --copy-metadata pylibjpeg-libjpeg --copy-metadata pylibjpeg-openjpeg main.py
 if ($LASTEXITCODE) { throw "Packaging CT-cut failed." }
 
 $Exe = Join-Path $PSScriptRoot "dist\CT-cut\CT-cut.exe"

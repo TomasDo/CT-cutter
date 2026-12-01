@@ -1,4 +1,7 @@
 numpy>=2.0,<3
 pydicom>=3.0.1,<4
+pylibjpeg>=2.0,<3
+pylibjpeg-libjpeg>=2.2,<3
+pylibjpeg-openjpeg>=2.4,<3
 python-gdcm>=3.2.6,<4
 PySide6-Essentials>=6.8,<7

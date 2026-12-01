@@ -78,7 +78,7 @@ def test_compressed_resize_updates_geometry(tmp_path, make_ct):
 @pytest.mark.parametrize("syntax, message", [
     (RLELossless, "RLE Lossless 像素数据解码失败"),
     (JPEGLosslessSV1, "JPEG Lossless SV1 像素数据解码失败"),
-    (UID("1.2.840.10008.1.2.4.50"), "暂不支持 DICOM 编码"),
+    (UID("1.2.840.10008.1.2.4.100"), "暂不支持 DICOM 编码"),
 ])
 def test_readable_slice_survives_bad_neighbor(tmp_path, make_ct, syntax, message):
     source = tmp_path / "source"
@@ -106,3 +106,80 @@ def test_missing_decoder_is_reported_at_scan(tmp_path, make_ct, monkeypatch):
     monkeypatch.setattr(dicom, "get_decoder", lambda syntax: SimpleNamespace(available_plugins=()))
     series, = scan_folder(tmp_path).series
     assert "JPEG Lossless SV1 解码器无法加载" in series.issue
+
+
+# 8 x 8 monochrome codestreams generated from known values with libjpeg-turbo and OpenJPH.
+JPEG8 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+    "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABf/EABQQ"
+    "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AYf/Z"
+)
+JPEG12 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+    "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wQALDAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAADf/EABQQ"
+    "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AIJ3/2Q=="
+)
+HT_LOSSLESS = (
+    "/0//UQApQAAAAAAIAAAACAAAAAAAAAAAAAAACAAAAAgAAAAAAAAAAAABCwEB/1AACAACAAAABf9SAAwAAgABAA"
+    "EEBEAB/1wAByBoaGho/2QAFwABT3BlbkpQSCBWZXIgMC4zMy4wLv9VABAAYAAAAAAAMAAAAAAAH/+QAAoAAAAA"
+    "ADAAAv+TwALf/3/9+7/9+19//tP/fc3f/cvffvKzf/wA9ZchADG4AP+QAAoAAAAAAB8BAv+TwAJYAE7woAvkAG"
+    "77wEnstQD/2Q=="
+)
+HT_LOSSY = (
+    "/0//UQApQAAAAAAIAAAACAAAAAAAAAAAAAAACAAAAAgAAAAAAAAAAAABCwEB/1AACAACAAAAJv9SAAwAAgABAA"
+    "EEBEAA/1wACyJoJHfSd9J3Yf9kABcAAU9wZW5KUEggVmVyIDAuMzMuMC7/VQAQAGAAAAAAADMAAAAAABz/kAAK"
+    "AAAAAAAzAAL/k8AC6EBl3/K7/slf/cc//cXPe6xv96le7qPe7Zn+APWXKUAxuAD/kAAKAAAAAAAcAQL/k6AAqg"
+    "AiGhpFSSm76jYA/9k="
+)
+
+
+@pytest.mark.parametrize("syntax, frame, bits, expected", [
+    (dicom.JPEGBaseline8Bit, JPEG8, 8, 131),
+    (dicom.JPEGExtended12Bit, JPEG12, 12, 1285),
+    (dicom.HTJ2KLossless, HT_LOSSLESS, 12, None),
+    (dicom.HTJ2KLosslessRPCL, HT_LOSSLESS, 12, None),
+    (dicom.HTJ2K, HT_LOSSY, 12, None),
+])
+def test_bundled_jpeg_and_htj2k_pixels(tmp_path, make_ct, syntax, frame, bits, expected):
+    path = tmp_path / "slice"
+    original = make_ct(path, pixels=np.zeros((8, 8)), BitsAllocated=8 if bits == 8 else 16,
+                       BitsStored=bits, HighBit=bits - 1, PixelRepresentation=0)
+    if syntax == dicom.HTJ2K:
+        original.LossyImageCompression = "01"
+    write_encapsulated(path, original, syntax, b64decode(frame))
+    series, = scan_folder(tmp_path).series
+    assert not series.issue
+    assert preview_slice(series.slices[0])[0].shape == (8, 8)
+    folder = export_series(series, 1, 1, False, tmp_path)
+    result = dcmread(next(folder.glob("*.dcm")))
+    assert result.file_meta.TransferSyntaxUID == ExplicitVRLittleEndian
+    assert result.BitsAllocated == 16 and result.BitsStored == 12
+    if expected is not None:
+        np.testing.assert_array_equal(result.pixel_array, expected)
+        assert result.LossyImageCompression == "01"
+    else:
+        np.testing.assert_allclose(result.pixel_array, np.arange(64).reshape(8, 8),
+                                   rtol=0, atol=int(syntax == dicom.HTJ2K))
+        np.testing.assert_array_equal(result.pixel_array, dcmread(path).pixel_array)
+
+
+def test_jpeg_lossless_falls_back_to_other_bundled_decoder(tmp_path, make_ct, monkeypatch):
+    path = tmp_path / "image"
+    source = make_ct(path, pixels=np.zeros((8, 8)))
+    write_encapsulated(path, source, JPEGLosslessSV1, JPEG_LOSSLESS_FRAME)
+    volume, = scan_folder(tmp_path).series
+    plugins = []
+    decode = dicom.pixel_array
+
+    def try_codec(*args, decoding_plugin, **options):
+        plugins.append(decoding_plugin)
+        if decoding_plugin == "gdcm":
+            raise RuntimeError("fixture simulates a rejected codestream")
+        return decode(*args, decoding_plugin=decoding_plugin, **options)
+
+    monkeypatch.setattr(dicom, "pixel_array", try_codec)
+    folder = export_series(volume, 1, 1, False, tmp_path)
+    result = dcmread(next(folder.glob("*.dcm")))
+    np.testing.assert_array_equal(result.pixel_array,
+                                  np.clip(100 * np.arange(64).reshape(8, 8) - 3000, -2048, 2047))
+    assert plugins == ["gdcm", "pylibjpeg"]
