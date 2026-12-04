@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ctcut import __version__
 from ctcut.dicom import (
     TARGET_SIZE, Cancelled, DicomError, ScanResult, Series, encoding_name,
     export_series, preview_slice, scan_folder,
@@ -116,7 +117,7 @@ class SliceViewer(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("CT-cut")
+        self.setWindowTitle(f"CT-cut {__version__}")
         self.resize(1180, 800)
         self.setMinimumSize(890, 680)
         self.series: Series | None = None
@@ -522,6 +523,7 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("CT-cut")
+    app.setApplicationVersion(__version__)
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setStyle("Fusion")
     app.setStyleSheet("""

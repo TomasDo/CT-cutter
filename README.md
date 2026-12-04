@@ -43,7 +43,9 @@ py -3.12-64 -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-在 Windows x64 上运行 `powershell -ExecutionPolicy Bypass -File .\build-windows.ps1`，生成 `dist/CT-cut-windows-x64.zip`。脚本在打包后检查内置解码器能否加载。使用者解压整包后运行其中的 `CT-cut/CT-cut.exe`，无需单独安装 Python 或解码器。打包依赖见 [PyInstaller 手册](https://www.pyinstaller.org/en/latest/index.html)。
+版本号定义在 `ctcut/__init__.py` 的 `__version__`。软件标题栏显示该版本，Windows 打包脚本用它设置可执行文件的版本信息和压缩包文件名。
+
+在 Windows x64 上运行 `powershell -ExecutionPolicy Bypass -File .\build-windows.ps1`，当前版本生成 `dist/CT-cut-0.1.0-windows-x64.zip`。脚本在生成压缩包前核对可执行文件版本并检查内置解码器能否加载。使用者解压整包后运行其中的 `CT-cut/CT-cut.exe`，无需单独安装 Python 或解码器。 [PyInstaller 手册](https://www.pyinstaller.org/en/stable/usage.html#capturing-windows-version-data)
 
 打包引入 `pylibjpeg-libjpeg` 和 `pylibjpeg-openjpeg`，两者分别采用 GPLv3 和 MIT 许可证。[libjpeg 插件许可证](https://github.com/pydicom/pylibjpeg-libjpeg/blob/main/LICENSE) · [OpenJPEG 插件许可证](https://github.com/pydicom/pylibjpeg-openjpeg/blob/main/LICENSE)
 
